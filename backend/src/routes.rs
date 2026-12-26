@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::db::Db;
+use crate::expiry;
 use crate::models::{FileRecord, WebhookRecord};
 use crate::security::SESSION_COOKIE;
 use crate::security::{
@@ -8,6 +9,7 @@ use crate::security::{
 use anyhow::Result;
 use askama::Template;
 use axum::body::Body;
+use axum::extract::multipart::{Multipart, MultipartError};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -290,11 +292,33 @@ async fn logout(jar: CookieJar) -> impl IntoResponse {
 async fn universal_upload(
     State(state): State<Arc<AppState>>,
     auth: Option<AuthCtx>,
-    mut multipart: axum::extract::Multipart,
-) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
+    multipart: Multipart,
+) -> Result<Response, (StatusCode, &'static str)> {
     let owner_id = auth.map(|a| a.user_id);
     let slug = gen_slug(7);
 
+    let res = store_upload(&state, owner_id, slug.clone(), multipart).await;
+    if res.is_err() {
+        // Don't keep the file of an upload that was refused
+        let _ = tfs::remove_dir_all(FsPath::new(&state.config.data_dir).join(&slug)).await;
+    }
+    res
+}
+
+fn multipart_error(e: MultipartError) -> (StatusCode, &'static str) {
+    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        (StatusCode::PAYLOAD_TOO_LARGE, "Uploads can be up to 100 MB")
+    } else {
+        (StatusCode::BAD_REQUEST, "The upload was cut off")
+    }
+}
+
+async fn store_upload(
+    state: &Arc<AppState>,
+    owner_id: Option<Uuid>,
+    slug: String,
+    mut multipart: Multipart,
+) -> Result<Response, (StatusCode, &'static str)> {
     // Temp storage for multipart parsing
     let mut url_val: Option<String> = None;
     let mut content_val: Option<String> = None;
@@ -304,20 +328,16 @@ async fn universal_upload(
     let mut expires_val: Option<String> = None;
     let mut file_data: Option<(String, String, String, i64)> = None; // (Name, Path, Mime, Size)
 
-    while let Some(mut field) = multipart
-        .next_field()
-        .await
-        .map_err(|_| (StatusCode::BAD_REQUEST, "multipart error"))?
-    {
+    while let Some(mut field) = multipart.next_field().await.map_err(multipart_error)? {
         let name = field.name().unwrap_or("").to_string();
 
         match name.as_str() {
-            "url" => url_val = Some(field.text().await.unwrap_or_default()),
-            "content" => content_val = Some(field.text().await.unwrap_or_default()),
-            "title" => title_val = Some(field.text().await.unwrap_or_default()),
-            "syntax" => syntax_val = Some(field.text().await.unwrap_or_default()),
-            "password" => password_val = Some(field.text().await.unwrap_or_default()),
-            "expires_at" => expires_val = Some(field.text().await.unwrap_or_default()),
+            "url" => url_val = Some(field.text().await.map_err(multipart_error)?),
+            "content" => content_val = Some(field.text().await.map_err(multipart_error)?),
+            "title" => title_val = Some(field.text().await.map_err(multipart_error)?),
+            "syntax" => syntax_val = Some(field.text().await.map_err(multipart_error)?),
+            "password" => password_val = Some(field.text().await.map_err(multipart_error)?),
+            "expires_at" => expires_val = Some(field.text().await.map_err(multipart_error)?),
             "file" => {
                 // Only keep the last part, the client controls this name
                 let fname = field
@@ -341,16 +361,15 @@ async fn universal_upload(
                     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "fs error"))?;
 
                 let mut size_bytes = 0;
-                while let Some(chunk) = field
-                    .chunk()
-                    .await
-                    .map_err(|_| (StatusCode::BAD_REQUEST, "read error"))?
-                {
+                while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
                     f.write_all(&chunk)
                         .await
                         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "write error"))?;
                     size_bytes += chunk.len() as i64;
                 }
+                f.flush()
+                    .await
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "write error"))?;
                 file_data = Some((
                     fname,
                     full_path.to_string_lossy().to_string(),
@@ -362,12 +381,11 @@ async fn universal_upload(
         }
     }
 
-    let expires_at = expires_val.and_then(|s| {
-        // We try a few formats just in case
-        NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S")
-            .or_else(|_| NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M"))
-            .ok()
-    });
+    let expires_at = expiry::parse(
+        expires_val.as_deref(),
+        owner_id.is_some(),
+        Utc::now().naive_utc(),
+    )?;
 
     let password_hash = password_val
         .filter(|p| !p.trim().is_empty()) // Don't hash empty strings
@@ -400,9 +418,17 @@ async fn universal_upload(
             "New url: {}/s/{} => {}",
             state.config.base_url, rec.slug, target
         );
-        dispatch_webhooks(&state, owner_id, "url.created", rec, msg).await;
+        dispatch_webhooks(state, owner_id, "url.created", rec, msg).await;
 
-        return Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": slug, "url": format!("{}/s/{}", state.config.base_url, slug) }))).into_response());
+        return Ok((
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "id": slug,
+                "url": format!("{}/s/{}", state.config.base_url, slug),
+                "expires_at": expires_at,
+            })),
+        )
+            .into_response());
     }
 
     let title_val = title_val.filter(|t| !t.trim().is_empty());
@@ -454,7 +480,7 @@ async fn universal_upload(
         })?;
 
         let msg = format!("New file: {}/i/{}", state.config.base_url, rec.slug);
-        dispatch_webhooks(&state, owner_id, "file.created", rec.clone(), msg).await;
+        dispatch_webhooks(state, owner_id, "file.created", rec.clone(), msg).await;
 
         return Ok((
             StatusCode::CREATED,
@@ -464,6 +490,7 @@ async fn universal_upload(
                 url: format!("{}/i/{}", state.config.base_url, slug),
                 raw_url: format!("{}/i/raw/{}", state.config.base_url, slug),
                 bin_url: format!("{}/i/bin/{}", state.config.base_url, slug),
+                expires_at,
             }),
         )
             .into_response());
@@ -515,12 +542,6 @@ async fn resolve_url(
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?
         .ok_or((StatusCode::NOT_FOUND, "not found"))?;
-
-    if let Some(expires_at) = rec.expires_at {
-        if expires_at < Utc::now().naive_utc() {
-            return Err((StatusCode::NOT_FOUND, "expired"));
-        }
-    }
 
     if let Some(hash) = rec.password_hash.as_deref() {
         let Some(pass) = q.password.as_deref() else {
@@ -619,6 +640,7 @@ struct UploadResponse {
     url: String,
     raw_url: String,
     bin_url: String,
+    expires_at: Option<NaiveDateTime>,
 }
 
 async fn serve_file_handler(
@@ -730,7 +752,7 @@ async fn delete_any(
                 .delete_file_by_slug(&body.id)
                 .await
                 .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
-            let _ = fs::remove_file(&rec.path);
+            expiry::remove_stored(&rec.path).await;
         }
         "url" => {
             let rec = state

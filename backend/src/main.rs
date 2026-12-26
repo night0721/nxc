@@ -1,5 +1,6 @@
 mod config;
 mod db;
+mod expiry;
 mod models;
 mod routes;
 mod security;
@@ -37,6 +38,8 @@ async fn main() -> anyhow::Result<()> {
         .run(&db.pool)
         .await
         .context("failed to run database migrations")?;
+
+    tokio::spawn(expiry::cleanup_loop(db.clone()));
 
     let shared_state = Arc::new(routes::AppState { config, db });
 

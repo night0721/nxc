@@ -76,86 +76,82 @@ impl Db {
         Ok(user)
     }
 
+    // The queries below are not checked at compile time, so the backend can be
+    // built against a database that has not been migrated yet
     pub async fn insert_file(&self, file: &FileRecord) -> Result<FileRecord> {
-        let rec = sqlx::query_as!(
-            FileRecord,
+        let rec = sqlx::query_as(
             r#"INSERT INTO files
                 (id, owner_id, slug, path, mime_type, size_bytes, title, syntax, password_hash, delete_at, created_at)
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-               RETURNING id, owner_id, slug, path, mime_type, size_bytes, title, syntax, password_hash, delete_at, created_at"#,
-            file.id,
-            file.owner_id,
-            file.slug,
-            file.path,
-            file.mime_type,
-            file.size_bytes,
-            file.title,
-            file.syntax,
-            file.password_hash,
-            file.delete_at,
-            file.created_at
+               RETURNING *"#,
         )
+        .bind(file.id)
+        .bind(file.owner_id)
+        .bind(&file.slug)
+        .bind(&file.path)
+        .bind(&file.mime_type)
+        .bind(file.size_bytes)
+        .bind(&file.title)
+        .bind(&file.syntax)
+        .bind(&file.password_hash)
+        .bind(file.delete_at)
+        .bind(file.created_at)
         .fetch_one(&self.pool)
         .await?;
         Ok(rec)
     }
 
     pub async fn get_file_by_slug(&self, slug: &str) -> Result<Option<FileRecord>> {
-        let rec = sqlx::query_as!(
-            FileRecord,
-            r#"SELECT id, owner_id, slug, path, mime_type, size_bytes, title, syntax, password_hash, delete_at, created_at
-               FROM files WHERE slug = $1"#,
-            slug
+        let rec = sqlx::query_as(
+            r#"SELECT * FROM files
+               WHERE slug = $1 AND (delete_at IS NULL OR delete_at > now() AT TIME ZONE 'utc')"#,
         )
+        .bind(slug)
         .fetch_optional(&self.pool)
         .await?;
         Ok(rec)
     }
 
     pub async fn list_files(&self, owner_id: Option<uuid::Uuid>) -> Result<Vec<FileRecord>> {
-        let rows = if let Some(owner_id) = owner_id {
-            sqlx::query_as!(
-                FileRecord,
-                r#"SELECT id, owner_id, slug, path, mime_type, size_bytes, title, syntax, password_hash, delete_at, created_at
-                   FROM files WHERE owner_id = $1 ORDER BY created_at DESC"#,
-                owner_id
-            )
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            // nothing as only authenticated users can see files
-            vec![]
-        };
+        // nothing without an owner as only authenticated users can see files
+        let rows = sqlx::query_as(
+            r#"SELECT * FROM files
+               WHERE owner_id = $1 AND (delete_at IS NULL OR delete_at > now() AT TIME ZONE 'utc')
+               ORDER BY created_at DESC"#,
+        )
+        .bind(owner_id)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows)
     }
 
     pub async fn list_urls(&self, owner_id: Option<uuid::Uuid>) -> Result<Vec<UrlRecord>> {
-        let rows = if let Some(owner_id) = owner_id {
-            sqlx::query_as!(
-                UrlRecord,
-                r#"SELECT id, owner_id, slug, target_url, password_hash, expires_at, created_at
-                   FROM urls WHERE owner_id = $1 ORDER BY created_at DESC"#,
-                owner_id
-            )
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            vec![]
-        };
+        let rows = sqlx::query_as(
+            r#"SELECT * FROM urls
+               WHERE owner_id = $1 AND (expires_at IS NULL OR expires_at > now() AT TIME ZONE 'utc')
+               ORDER BY created_at DESC"#,
+        )
+        .bind(owner_id)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows)
     }
 
     pub async fn delete_file_by_slug(&self, slug: &str) -> Result<Option<FileRecord>> {
-        let rec = sqlx::query_as!(
-            FileRecord,
-            r#"DELETE FROM files
-               WHERE slug = $1
-               RETURNING id, owner_id, slug, path, mime_type, size_bytes, title, syntax, password_hash, delete_at, created_at"#,
-            slug
-        )
-        .fetch_optional(&self.pool)
-        .await?;
+        let rec = sqlx::query_as("DELETE FROM files WHERE slug = $1 RETURNING *")
+            .bind(slug)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(rec)
+    }
+
+    pub async fn delete_expired_files(&self) -> Result<Vec<FileRecord>> {
+        let rows = sqlx::query_as(
+            "DELETE FROM files WHERE delete_at <= now() AT TIME ZONE 'utc' RETURNING *",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     pub async fn insert_url(
@@ -166,46 +162,45 @@ impl Db {
         password_hash: Option<&str>,
         expires_at: Option<chrono::NaiveDateTime>,
     ) -> Result<UrlRecord> {
-        let rec = sqlx::query_as!(
-            UrlRecord,
-            r#"INSERT INTO urls
-                (owner_id, slug, target_url, password_hash, expires_at)
+        let rec = sqlx::query_as(
+            r#"INSERT INTO urls (owner_id, slug, target_url, password_hash, expires_at)
                VALUES ($1,$2,$3,$4,$5)
-               RETURNING id, owner_id, slug, target_url, password_hash, expires_at, created_at"#,
-            owner_id,
-            slug,
-            target_url,
-            password_hash,
-            expires_at
+               RETURNING *"#,
         )
+        .bind(owner_id)
+        .bind(slug)
+        .bind(target_url)
+        .bind(password_hash)
+        .bind(expires_at)
         .fetch_one(&self.pool)
         .await?;
         Ok(rec)
     }
 
     pub async fn get_url_by_slug(&self, slug: &str) -> Result<Option<UrlRecord>> {
-        let rec = sqlx::query_as!(
-            UrlRecord,
-            r#"SELECT id, owner_id, slug, target_url, password_hash, expires_at, created_at
-               FROM urls WHERE slug = $1"#,
-            slug
+        let rec = sqlx::query_as(
+            r#"SELECT * FROM urls
+               WHERE slug = $1 AND (expires_at IS NULL OR expires_at > now() AT TIME ZONE 'utc')"#,
         )
+        .bind(slug)
         .fetch_optional(&self.pool)
         .await?;
         Ok(rec)
     }
 
     pub async fn delete_url_by_slug(&self, slug: &str) -> Result<Option<UrlRecord>> {
-        let rec = sqlx::query_as!(
-            UrlRecord,
-            r#"DELETE FROM urls
-               WHERE slug = $1
-               RETURNING id, owner_id, slug, target_url, password_hash, expires_at, created_at"#,
-            slug
-        )
-        .fetch_optional(&self.pool)
-        .await?;
+        let rec = sqlx::query_as("DELETE FROM urls WHERE slug = $1 RETURNING *")
+            .bind(slug)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(rec)
+    }
+
+    pub async fn delete_expired_urls(&self) -> Result<()> {
+        sqlx::query("DELETE FROM urls WHERE expires_at <= now() AT TIME ZONE 'utc'")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn insert_webhook(&self, webhook: &WebhookRecord) -> Result<WebhookRecord> {

@@ -40,6 +40,17 @@ You would need to fill .env.example then rename it to .env for the backend serve
 * **GET** `/i/raw/:slug` — Serves the raw file with the original mime-type.
 * **GET** `/i/bin/:slug` — Direct file/image download as attachment.
 
+### Upload fields
+
+These work on every `POST /`.
+
+* `expires_at` — When the link stops working. `30m`, `3h`, `7d`, or a UTC time like `2026-02-15T12:00`. Defaults to `3h`. `never` and anything over 30 days need an account.
+* `password` — Ask for this password before opening the link.
+* `title` — Name of the file or paste. Defaults to the file name, or the first line of the paste.
+* `syntax` — Language to highlight a paste as.
+
+Expired files and links stop working straight away and are deleted within 10 minutes. Uploads can be up to 100 MB.
+
 ### Management
 
 * **GET** `/api/urls` — Lists all short URLs owned by the current user.
