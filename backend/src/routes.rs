@@ -302,7 +302,7 @@ async fn universal_upload(
     let mut syntax_val: Option<String> = None;
     let mut password_val: Option<String> = None;
     let mut expires_val: Option<String> = None;
-    let mut file_data: Option<(String, String, i64)> = None; // (Path, Mime, Size)
+    let mut file_data: Option<(String, String, String, i64)> = None; // (Name, Path, Mime, Size)
 
     while let Some(mut field) = multipart
         .next_field()
@@ -351,10 +351,12 @@ async fn universal_upload(
                         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "write error"))?;
                     size_bytes += chunk.len() as i64;
                 }
-                file_data = Some((full_path.to_string_lossy().to_string(), mime, size_bytes));
-                if title_val.is_none() {
-                    title_val = Some(fname);
-                }
+                file_data = Some((
+                    fname,
+                    full_path.to_string_lossy().to_string(),
+                    mime,
+                    size_bytes,
+                ));
             }
             _ => {}
         }
@@ -403,7 +405,9 @@ async fn universal_upload(
         return Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": slug, "url": format!("{}/s/{}", state.config.base_url, slug) }))).into_response());
     }
 
-    let final_rec = if let Some((path, mime, size)) = file_data {
+    let title_val = title_val.filter(|t| !t.trim().is_empty());
+
+    let final_rec = if let Some((fname, path, mime, size)) = file_data {
         // It was a real file
         Some(FileRecord {
             id: Uuid::new_v4(),
@@ -412,7 +416,7 @@ async fn universal_upload(
             path,
             mime_type: mime.clone(),
             size_bytes: size,
-            title: title_val.clone(),
+            title: title_val.or(Some(fname)),
             syntax: Some(syntax_val.clone().unwrap_or_default()),
             password_hash: password_hash.clone(),
             delete_at: expires_at,
@@ -433,7 +437,7 @@ async fn universal_upload(
             path: full_path.to_string_lossy().to_string(),
             mime_type: "text/plain".to_string(),
             size_bytes: content.len() as i64,
-            title: title_val.clone(),
+            title: title_val.or_else(|| Some(paste_title(&content, &slug))),
             syntax: Some(syntax_val.clone().unwrap_or_default()),
             password_hash: password_hash.clone(),
             delete_at: expires_at,
@@ -450,12 +454,13 @@ async fn universal_upload(
         })?;
 
         let msg = format!("New file: {}/i/{}", state.config.base_url, rec.slug);
-        dispatch_webhooks(&state, owner_id, "file.created", rec, msg).await;
+        dispatch_webhooks(&state, owner_id, "file.created", rec.clone(), msg).await;
 
         return Ok((
             StatusCode::CREATED,
             Json(UploadResponse {
                 id: slug.clone(),
+                title: rec.title,
                 url: format!("{}/i/{}", state.config.base_url, slug),
                 raw_url: format!("{}/i/raw/{}", state.config.base_url, slug),
                 bin_url: format!("{}/i/bin/{}", state.config.base_url, slug),
@@ -468,6 +473,16 @@ async fn universal_upload(
         StatusCode::BAD_REQUEST,
         "Empty request: provide 'url', 'file', or 'content'",
     ))
+}
+
+// A paste without a title is named after its first line
+fn paste_title(content: &str, slug: &str) -> String {
+    content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().filter(|c| !c.is_control()).take(40).collect())
+        .unwrap_or_else(|| slug.to_string())
 }
 
 // Helper to keep the main logic clean
@@ -600,6 +615,7 @@ async fn view_handler(
 #[derive(Serialize)]
 struct UploadResponse {
     id: String,
+    title: Option<String>,
     url: String,
     raw_url: String,
     bin_url: String,
