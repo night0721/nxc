@@ -6,12 +6,21 @@
 
 NightX Client File Uploader is a simple host for file uploader, paste bin and URL shortener, with oauth and dashboard.
 
+# Features
+* Drop files, paste text or a link into one box, with upload progress
+* Links expire after 3 hours unless you pick something else
+* One-time links that are deleted after they are opened
+* Password protected links
+* Viewer with syntax highlighting, images, video, audio and PDF
+* Log in with GitHub to keep a history, delete uploads and make links that never expire
+* Discord webhook for new uploads
+
 # Usage
 ```sh
 ./start
 ```
 
-You would need to fill .env.example then rename it to .env for the backend server to work, and `nginx.conf` is provided for reverse proxy.
+You would need to fill .env.example then rename it to .env for the backend server to work, and `nginx.conf` is provided for reverse proxy. `VITE_NXC_BACKEND` can stay empty unless the frontend is served from somewhere else than the backend.
 
 ## Routes
 
