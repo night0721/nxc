@@ -319,7 +319,13 @@ async fn universal_upload(
             "password" => password_val = Some(field.text().await.unwrap_or_default()),
             "expires_at" => expires_val = Some(field.text().await.unwrap_or_default()),
             "file" => {
-                let filename = field.file_name().map(|s| s.to_string());
+                // Only keep the last part, the client controls this name
+                let fname = field
+                    .file_name()
+                    .and_then(|n| FsPath::new(n).file_name())
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| slug.clone());
                 let mime = field
                     .content_type()
                     .unwrap_or("application/octet-stream")
@@ -329,7 +335,6 @@ async fn universal_upload(
                     .await
                     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "fs error"))?;
 
-                let fname = filename.unwrap_or_else(|| slug.clone());
                 let full_path = dir.join(&fname);
                 let mut f = TokioFile::create(&full_path)
                     .await
