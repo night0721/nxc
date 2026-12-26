@@ -1,7 +1,12 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use sqlx::types::chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::FromRow;
 use uuid::Uuid;
+
+// Clients only need to know if there is a password, not its hash
+fn is_set<S: Serializer>(hash: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_bool(hash.is_some())
+}
 
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct UserRecord {
@@ -23,6 +28,7 @@ pub struct FileRecord {
     pub size_bytes: i64,
     pub title: Option<String>,
     pub syntax: Option<String>,
+    #[serde(rename = "protected", serialize_with = "is_set")]
     pub password_hash: Option<String>,
     pub delete_at: Option<NaiveDateTime>,
     pub created_at: DateTime<Utc>,
@@ -34,6 +40,7 @@ pub struct UrlRecord {
     pub owner_id: Option<Uuid>,
     pub slug: String,
     pub target_url: String,
+    #[serde(rename = "protected", serialize_with = "is_set")]
     pub password_hash: Option<String>,
     pub expires_at: Option<NaiveDateTime>,
     pub created_at: DateTime<Utc>,

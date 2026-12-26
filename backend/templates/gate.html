@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+
+{% block title %}{{ heading }}{% endblock %}
+
+{% block style %}
+		main { max-width: 26rem; margin: 12vh auto 0; }
+		h1 { font-size: 1.5rem; line-height: 1.25; font-weight: 700; }
+		main p { margin-top: 0.5rem; color: var(--subtext); }
+		main p.error { color: var(--red); }
+		form { display: flex; gap: 0.5rem; margin-top: 1.25rem; }
+		form input { flex: 1; }
+{% endblock %}
+
+{% block main %}
+	<h1>{{ heading }}</h1>
+	<p>{{ text }}</p>
+	{% if let Some(button) = button %}
+	<form method="post">
+		{% if ask_password %}
+		<input type="password" name="password" aria-label="Password" placeholder="Password" autocomplete="off" required autofocus>
+		{% endif %}
+		<button class="btn primary">{{ button }}</button>
+	</form>
+	{% endif %}
+	{% if wrong_password %}
+	<p class="error" role="alert">Wrong password. Check it and try again.</p>
+	{% endif %}
+{% endblock %}

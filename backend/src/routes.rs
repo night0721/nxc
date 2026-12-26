@@ -4,7 +4,8 @@ use crate::expiry;
 use crate::models::{FileRecord, WebhookRecord};
 use crate::security::SESSION_COOKIE;
 use crate::security::{
-    build_session_cookie, hash_password, verify_password, AuthCtx, SessionClaims,
+    build_session_cookie, build_unlock_cookie, hash_password, is_unlocked, verify_password,
+    AuthCtx, SessionClaims,
 };
 use anyhow::Result;
 use askama::Template;
@@ -14,7 +15,7 @@ use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, get_service, post};
-use axum::{Json, Router};
+use axum::{Form, Json, Router};
 use axum_extra::extract::cookie::{Cookie, CookieJar};
 use oauth2::{
     basic::BasicClient, basic::BasicErrorResponseType, reqwest::Error as ReqwestError, AuthUrl,
@@ -75,9 +76,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/auth/logout", post(logout))
         .route("/", get_service(serve_dir.clone()).post(universal_upload))
         // url shortener
-        .route("/s/:slug", get(resolve_url))
+        .route("/s/:slug", get(resolve_url).post(open_url))
         // files
-        .route("/i/:slug", get(view_handler))
+        .route("/i/:slug", get(view_handler).post(open_file))
         .route("/i/:mode/:slug", get(serve_file_handler))
         // misc
         .route("/api/files", get(list_files))
@@ -525,43 +526,95 @@ async fn dispatch_webhooks<T: Serialize + Clone + Send + 'static>(
     }
 }
 
-// URL Shortener
+// Page shown instead of a link that can't be opened straight away
+#[derive(Template)]
+#[template(path = "gate.html")]
+struct GateTemplate {
+    heading: &'static str,
+    text: &'static str,
+    button: Option<&'static str>,
+    ask_password: bool,
+    wrong_password: bool,
+}
+
+fn gone_page() -> Response {
+    let page = GateTemplate {
+        heading: "This link doesn't work",
+        text: "It has expired, was deleted, or never existed.",
+        button: None,
+        ask_password: false,
+        wrong_password: false,
+    };
+    (StatusCode::NOT_FOUND, page).into_response()
+}
+
+fn password_page(wrong_password: bool) -> Response {
+    let page = GateTemplate {
+        heading: "This link needs a password",
+        text: "Ask whoever sent it to you if you don't have it.",
+        button: Some("Open"),
+        ask_password: true,
+        wrong_password,
+    };
+    (StatusCode::UNAUTHORIZED, page).into_response()
+}
+
+// The password comes from ?password= on GET and from the form above on POST
 #[derive(Deserialize)]
-struct UrlQuery {
+struct Password {
     password: Option<String>,
 }
 
+fn form_password(form: Option<Form<Password>>) -> Option<String> {
+    form.and_then(|Form(f)| f.password)
+}
+
+// URL Shortener
 async fn resolve_url(
     State(state): State<Arc<AppState>>,
     Path(slug): Path<String>,
-    Query(q): Query<UrlQuery>,
-) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
-    let rec = state
+    Query(q): Query<Password>,
+) -> Result<Response, (StatusCode, &'static str)> {
+    let Some(rec) = state
         .db
         .get_url_by_slug(&slug)
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?
-        .ok_or((StatusCode::NOT_FOUND, "not found"))?;
+    else {
+        return Ok(gone_page());
+    };
 
-    if let Some(hash) = rec.password_hash.as_deref() {
-        let Some(pass) = q.password.as_deref() else {
-            return Err((StatusCode::UNAUTHORIZED, "missing password"));
-        };
-        let ok = verify_password(pass, hash)
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "verify error"))?;
-        if !ok {
-            return Err((StatusCode::UNAUTHORIZED, "bad password"));
-        }
+    if access_verify(rec.password_hash.as_deref(), q.password.as_deref()).is_err() {
+        return Ok(password_page(q.password.is_some()));
     }
 
-    Ok(Redirect::temporary(&rec.target_url))
+    Ok(Redirect::temporary(&rec.target_url).into_response())
+}
+
+async fn open_url(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    form: Option<Form<Password>>,
+) -> Result<Response, (StatusCode, &'static str)> {
+    let Some(rec) = state
+        .db
+        .get_url_by_slug(&slug)
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?
+    else {
+        return Ok(gone_page());
+    };
+
+    let password = form_password(form);
+    if access_verify(rec.password_hash.as_deref(), password.as_deref()).is_err() {
+        return Ok(password_page(password.is_some()));
+    }
+
+    // Must be 303, a 307 would send the password on to the target
+    Ok(Redirect::to(&rec.target_url).into_response())
 }
 
 // Pastebin
-#[derive(Deserialize)]
-struct PasteQuery {
-    password: Option<String>,
-}
 
 fn access_verify(
     password_hash: Option<&str>,
@@ -603,19 +656,58 @@ struct ViewTemplate {
 async fn view_handler(
     State(state): State<Arc<AppState>>,
     Path(slug): Path<String>,
-    Query(q): Query<PasteQuery>,
-) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
-    let rec = state
+    Query(q): Query<Password>,
+    jar: CookieJar,
+) -> Result<Response, (StatusCode, &'static str)> {
+    let Some(rec) = state
         .db
         .get_file_by_slug(&slug)
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?
-        .ok_or((StatusCode::NOT_FOUND, "not found"))?;
+    else {
+        return Ok(gone_page());
+    };
 
-    access_verify(rec.password_hash.as_deref(), q.password.as_deref())?;
+    if rec.password_hash.is_some() && !is_unlocked(&jar, &slug, &state.config.session_secret) {
+        return unlock(&state, &rec, jar, q.password.as_deref());
+    }
 
     let (preview, content) = read_preview(&rec).await;
-    Ok(render_view(rec, preview, content))
+    Ok(render_view(rec, preview, content).into_response())
+}
+
+async fn open_file(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    jar: CookieJar,
+    form: Option<Form<Password>>,
+) -> Result<Response, (StatusCode, &'static str)> {
+    let Some(rec) = state
+        .db
+        .get_file_by_slug(&slug)
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?
+    else {
+        return Ok(gone_page());
+    };
+
+    unlock(&state, &rec, jar, form_password(form).as_deref())
+}
+
+// Remember the password in a cookie, as the viewer also has to load the raw file
+fn unlock(
+    state: &AppState,
+    rec: &FileRecord,
+    jar: CookieJar,
+    password: Option<&str>,
+) -> Result<Response, (StatusCode, &'static str)> {
+    if access_verify(rec.password_hash.as_deref(), password).is_err() {
+        return Ok(password_page(password.is_some()));
+    }
+
+    let cookie = build_unlock_cookie(&rec.slug, &state.config.session_secret)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "session error"))?;
+    Ok((jar.add(cookie), Redirect::to(&format!("/i/{}", rec.slug))).into_response())
 }
 
 // How the viewer should show a file, and its content if that is text
@@ -693,7 +785,8 @@ struct UploadResponse {
 async fn serve_file_handler(
     State(state): State<Arc<AppState>>,
     Path((mode, slug)): Path<(String, String)>, // mode is "raw" or "bin"
-    Query(q): Query<UrlQuery>,
+    Query(q): Query<Password>,
+    jar: CookieJar,
 ) -> Result<Response, (StatusCode, &'static str)> {
     let rec = state
         .db
@@ -702,8 +795,9 @@ async fn serve_file_handler(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?
         .ok_or((StatusCode::NOT_FOUND, "not found"))?;
 
-    // Verification
-    access_verify(rec.password_hash.as_deref(), q.password.as_deref())?;
+    if !is_unlocked(&jar, &slug, &state.config.session_secret) {
+        access_verify(rec.password_hash.as_deref(), q.password.as_deref())?;
+    }
 
     let as_attachment = mode == "bin";
     serve_file(&rec.path, &rec.mime_type, as_attachment).await

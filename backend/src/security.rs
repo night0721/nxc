@@ -91,3 +91,36 @@ pub fn build_session_cookie(token: &str) -> Cookie<'static> {
         .build();
     cookie
 }
+
+// Remembers that the password of a file was entered, so the viewer can load it
+#[derive(Serialize, Deserialize)]
+struct UnlockClaims {
+    unlock: String,
+    exp: usize,
+}
+
+const UNLOCK_SECS: i64 = 3600;
+
+pub fn build_unlock_cookie(slug: &str, secret: &str) -> Result<Cookie<'static>> {
+    let claims = UnlockClaims {
+        unlock: slug.to_string(),
+        exp: (time::OffsetDateTime::now_utc().unix_timestamp() + UNLOCK_SECS) as usize,
+    };
+    let key = EncodingKey::from_secret(secret.as_bytes());
+    let token = encode(&Header::default(), &claims, &key)?;
+    Ok(Cookie::build((format!("nxc_unlock_{slug}"), token))
+        .http_only(true)
+        .path("/i")
+        .same_site(axum_extra::extract::cookie::SameSite::Lax)
+        .max_age(time::Duration::seconds(UNLOCK_SECS))
+        .build())
+}
+
+pub fn is_unlocked(jar: &CookieJar, slug: &str, secret: &str) -> bool {
+    let Some(cookie) = jar.get(&format!("nxc_unlock_{slug}")) else {
+        return false;
+    };
+    let key = DecodingKey::from_secret(secret.as_bytes());
+    decode::<UnlockClaims>(cookie.value(), &key, &Validation::default())
+        .is_ok_and(|data| data.claims.unlock == slug)
+}
