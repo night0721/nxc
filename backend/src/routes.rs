@@ -584,15 +584,20 @@ fn access_verify(
     Ok(())
 }
 
+// Text bigger than this is not shown in the viewer
+const MAX_PREVIEW: i64 = 1024 * 1024;
+
 #[derive(Template)]
 #[template(path = "view.html")]
 struct ViewTemplate {
     title: String,
+    size: String,
     created_at: String,
+    expires_at: Option<String>,
     syntax: String,
+    preview: &'static str,
     content: String,
     slug: String,
-    mime_type: String,
 }
 
 async fn view_handler(
@@ -609,26 +614,68 @@ async fn view_handler(
 
     access_verify(rec.password_hash.as_deref(), q.password.as_deref())?;
 
-    // 2. Prepare content if it's a text file/paste
-    let is_text = rec.mime_type.starts_with("text/") || rec.syntax.is_some();
+    let (preview, content) = read_preview(&rec).await;
+    Ok(render_view(rec, preview, content))
+}
 
-    let content = if is_text {
-        // Only read into memory if we actually need to highlight it
-        tokio::fs::read_to_string(&rec.path)
-            .await
-            .unwrap_or_else(|_| "Error reading file content".to_string())
-    } else {
-        String::new() // Binary files don't need 'content' in the HTML
-    };
+// How the viewer should show a file, and its content if that is text
+async fn read_preview(rec: &FileRecord) -> (&'static str, String) {
+    let mime = rec.mime_type.to_ascii_lowercase();
+    for kind in ["image", "video", "audio"] {
+        if mime.starts_with(kind) {
+            return (kind, String::new());
+        }
+    }
+    if mime.starts_with("application/pdf") {
+        return ("pdf", String::new());
+    }
 
-    Ok(ViewTemplate {
-        title: rec.title.unwrap_or_else(|| rec.slug.clone()),
-        created_at: rec.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
-        syntax: rec.syntax.unwrap_or_else(|| "plaintext".to_string()),
+    // Source files often come without a text type, so look at the content
+    if rec.size_bytes <= MAX_PREVIEW {
+        if let Ok(text) = tfs::read_to_string(&rec.path).await {
+            if !text.contains('\0') {
+                return ("text", text);
+            }
+        }
+    }
+    ("none", String::new())
+}
+
+fn render_view(rec: FileRecord, preview: &'static str, content: String) -> ViewTemplate {
+    let title = rec.title.unwrap_or_else(|| rec.slug.clone());
+    // Without a language, highlight by file extension
+    let syntax = rec
+        .syntax
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            FsPath::new(&title)
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
+                .map(|e| e.to_string())
+        })
+        .unwrap_or_default();
+
+    ViewTemplate {
+        size: format_size(rec.size_bytes),
+        created_at: rec.created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        expires_at: rec
+            .delete_at
+            .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
         slug: rec.slug,
-        mime_type: rec.mime_type,
+        title,
+        syntax,
+        preview,
         content,
-    })
+    }
+}
+
+fn format_size(bytes: i64) -> String {
+    match bytes {
+        0..=1023 => format!("{} B", bytes),
+        1024..=1048575 => format!("{:.0} KB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MB", bytes as f64 / 1048576.0),
+    }
 }
 
 // Files
@@ -673,6 +720,12 @@ async fn serve_file(
     let stream = ReaderStream::new(file);
     let body = Body::from_stream(stream);
 
+    // Browsers don't assume UTF-8 for plain text
+    let mime_type = match mime_type {
+        "text/plain" => "text/plain; charset=utf-8",
+        other => other,
+    };
+
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -680,13 +733,27 @@ async fn serve_file(
             .unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
     if as_attachment {
-        headers.insert(
-            header::CONTENT_DISPOSITION,
-            HeaderValue::from_static("attachment"),
-        );
+        headers.insert(header::CONTENT_DISPOSITION, attachment(path));
     }
 
     Ok((headers, body).into_response())
+}
+
+// Download under the original name instead of the slug
+fn attachment(path: &str) -> HeaderValue {
+    let name = FsPath::new(path)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let mut value = String::from("attachment; filename*=UTF-8''");
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            value.push(b as char);
+        } else {
+            value.push_str(&format!("%{:02X}", b));
+        }
+    }
+    HeaderValue::from_str(&value).unwrap_or(HeaderValue::from_static("attachment"))
 }
 
 // List files

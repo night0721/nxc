@@ -1,0 +1,152 @@
+/* Shared by the frontend and the pages the backend renders */
+@font-face {
+	font-family: 'Atkinson';
+	src: url('/fonts/atkinson-next.woff2') format('woff2');
+	font-weight: 200 800;
+	font-display: swap;
+}
+
+@font-face {
+	font-family: 'Atkinson Mono';
+	src: url('/fonts/atkinson-mono.woff2') format('woff2');
+	font-weight: 200 800;
+	font-display: swap;
+}
+
+/* Catppuccin Macchiato */
+:root {
+	--crust: #181926;
+	--mantle: #1e2030;
+	--base: #24273a;
+	--surface0: #363a4f;
+	--surface1: #494d64;
+	--surface2: #5b6078;
+	--subtext: #a5adcb;
+	--text: #cad3f5;
+	--lavender: #b7bdf8;
+	--green: #a6da95;
+	--peach: #f5a97f;
+	--red: #ed8796;
+
+	--sans: 'Atkinson', system-ui, sans-serif;
+	--mono: 'Atkinson Mono', ui-monospace, monospace;
+
+	color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+	box-sizing: border-box;
+}
+
+body {
+	margin: 0;
+	min-height: 100vh;
+	background: var(--base);
+	color: var(--text);
+	font: 400 1rem/1.5 var(--sans);
+}
+
+h1,
+h2,
+p {
+	margin: 0;
+}
+
+a {
+	color: var(--lavender);
+	text-underline-offset: 0.2em;
+}
+
+:focus-visible {
+	outline: 2px solid var(--lavender);
+	outline-offset: 2px;
+}
+
+input,
+select,
+textarea,
+button {
+	font: inherit;
+	color: inherit;
+}
+
+input:not([type='checkbox']),
+select {
+	min-width: 0;
+	height: 2.5rem;
+	padding: 0 0.75rem;
+	border: 1px solid var(--surface1);
+	border-radius: 6px;
+	background: var(--mantle);
+}
+
+input::placeholder,
+textarea::placeholder {
+	color: var(--subtext);
+	opacity: 1;
+}
+
+input[type='checkbox'] {
+	width: 1.1rem;
+	height: 1.1rem;
+	margin: 0;
+	accent-color: var(--lavender);
+}
+
+.btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	height: 2.5rem;
+	padding: 0 1rem;
+	border: 1px solid var(--surface1);
+	border-radius: 6px;
+	background: transparent;
+	color: var(--text);
+	text-decoration: none;
+	white-space: nowrap;
+	cursor: pointer;
+}
+
+.btn:hover {
+	background: var(--surface0);
+}
+
+.btn.primary {
+	border-color: var(--lavender);
+	background: var(--lavender);
+	color: var(--crust);
+	font-weight: 650;
+}
+
+.btn.primary:hover {
+	background: var(--text);
+	border-color: var(--text);
+}
+
+.btn:disabled {
+	opacity: 0.45;
+	cursor: default;
+}
+
+.top {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1rem;
+	height: 4.5rem;
+}
+
+.mark {
+	color: var(--text);
+	font-size: 1.5rem;
+	font-weight: 800;
+	letter-spacing: -0.03em;
+	text-decoration: none;
+}
+
+.error {
+	color: var(--red);
+}

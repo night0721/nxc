@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<meta name="robots" content="noindex">
+	<title>{% block title %}{% endblock %}</title>
+	<link rel="icon" href="/night.jpg">
+	<link rel="stylesheet" href="/theme.css">
+	<style>
+		.page { max-width: 62rem; margin: 0 auto; padding: 0 1.25rem 4rem; }
+		{% block style %}{% endblock %}
+	</style>
+</head>
+<body>
+<div class="page">
+	<header class="top"><a class="mark" href="/">nxc</a></header>
+	<main>{% block main %}{% endblock %}</main>
+</div>
+</body>
+</html>
