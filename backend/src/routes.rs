@@ -373,6 +373,15 @@ async fn universal_upload(
 
     // URL Shortener
     if let Some(target) = url_val {
+        let target = reqwest::Url::parse(target.trim())
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.to_string())
+            .ok_or((
+                StatusCode::BAD_REQUEST,
+                "Only http and https links can be shortened",
+            ))?;
+
         let rec = state
             .db
             .insert_url(
