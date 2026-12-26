@@ -46,6 +46,7 @@ These work on every `POST /`.
 
 * `expires_at` — When the link stops working. `30m`, `3h`, `7d`, or a UTC time like `2026-02-15T12:00`. Defaults to `3h`. `never` and anything over 30 days need an account.
 * `password` — Ask for this password before opening the link. Scripts can add `?password=` to the URL instead.
+* `one_time` — Set to `true` to delete it after it is opened once. Opening asks for confirmation first, so link previews in chat apps don't use it up. Scripts can `POST` to `/i/raw/:slug` instead.
 * `title` — Name of the file or paste. Defaults to the file name, or the first line of the paste.
 * `syntax` — Language to highlight a paste as.
 

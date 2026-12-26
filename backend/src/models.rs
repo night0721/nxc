@@ -31,6 +31,7 @@ pub struct FileRecord {
     #[serde(rename = "protected", serialize_with = "is_set")]
     pub password_hash: Option<String>,
     pub delete_at: Option<NaiveDateTime>,
+    pub one_time: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -43,6 +44,7 @@ pub struct UrlRecord {
     #[serde(rename = "protected", serialize_with = "is_set")]
     pub password_hash: Option<String>,
     pub expires_at: Option<NaiveDateTime>,
+    pub one_time: bool,
     pub created_at: DateTime<Utc>,
 }
 

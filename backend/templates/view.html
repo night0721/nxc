@@ -13,6 +13,7 @@
 		.body iframe { width: 100%; height: 80vh; border: 0; border-radius: 6px; }
 		.body pre { margin: 0; border-radius: 6px; background: var(--crust); overflow-x: auto; }
 		.body code { display: block; padding: 1.25rem; font: 400 0.95rem/1.6 var(--mono); background: none !important; tab-size: 4; }
+		.once { margin-bottom: 1rem; color: var(--peach); }
 		.none { padding: 3rem 1.25rem; border-radius: 6px; background: var(--crust); color: var(--subtext); text-align: center; }
 {% endblock %}
 
@@ -32,10 +33,16 @@
 			{% if preview == "text" %}
 			<button class="btn primary" id="copy">Copy text</button>
 			{% endif %}
+			{% if !one_time %}
 			<a class="btn" href="/i/raw/{{ slug }}">Raw</a>
 			<a class="btn" href="/i/bin/{{ slug }}">Download</a>
+			{% endif %}
 		</div>
 	</div>
+
+	{% if one_time %}
+	<p class="once">This was a one-time link and is now deleted. Copy the text before you close this page.</p>
+	{% endif %}
 
 	<div class="body">
 		{% if preview == "image" %}

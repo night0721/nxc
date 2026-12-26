@@ -81,8 +81,8 @@ impl Db {
     pub async fn insert_file(&self, file: &FileRecord) -> Result<FileRecord> {
         let rec = sqlx::query_as(
             r#"INSERT INTO files
-                (id, owner_id, slug, path, mime_type, size_bytes, title, syntax, password_hash, delete_at, created_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+                (id, owner_id, slug, path, mime_type, size_bytes, title, syntax, password_hash, delete_at, one_time, created_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
                RETURNING *"#,
         )
         .bind(file.id)
@@ -95,6 +95,7 @@ impl Db {
         .bind(&file.syntax)
         .bind(&file.password_hash)
         .bind(file.delete_at)
+        .bind(file.one_time)
         .bind(file.created_at)
         .fetch_one(&self.pool)
         .await?;
@@ -161,10 +162,11 @@ impl Db {
         target_url: &str,
         password_hash: Option<&str>,
         expires_at: Option<chrono::NaiveDateTime>,
+        one_time: bool,
     ) -> Result<UrlRecord> {
         let rec = sqlx::query_as(
-            r#"INSERT INTO urls (owner_id, slug, target_url, password_hash, expires_at)
-               VALUES ($1,$2,$3,$4,$5)
+            r#"INSERT INTO urls (owner_id, slug, target_url, password_hash, expires_at, one_time)
+               VALUES ($1,$2,$3,$4,$5,$6)
                RETURNING *"#,
         )
         .bind(owner_id)
@@ -172,6 +174,7 @@ impl Db {
         .bind(target_url)
         .bind(password_hash)
         .bind(expires_at)
+        .bind(one_time)
         .fetch_one(&self.pool)
         .await?;
         Ok(rec)

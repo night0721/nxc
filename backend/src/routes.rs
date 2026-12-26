@@ -79,7 +79,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/s/:slug", get(resolve_url).post(open_url))
         // files
         .route("/i/:slug", get(view_handler).post(open_file))
-        .route("/i/:mode/:slug", get(serve_file_handler))
+        .route(
+            "/i/:mode/:slug",
+            get(serve_file_handler).post(take_file_handler),
+        )
         // misc
         .route("/api/files", get(list_files))
         .route("/api/urls", get(list_urls))
@@ -327,6 +330,7 @@ async fn store_upload(
     let mut syntax_val: Option<String> = None;
     let mut password_val: Option<String> = None;
     let mut expires_val: Option<String> = None;
+    let mut one_time = false;
     let mut file_data: Option<(String, String, String, i64)> = None; // (Name, Path, Mime, Size)
 
     while let Some(mut field) = multipart.next_field().await.map_err(multipart_error)? {
@@ -338,6 +342,10 @@ async fn store_upload(
             "title" => title_val = Some(field.text().await.map_err(multipart_error)?),
             "syntax" => syntax_val = Some(field.text().await.map_err(multipart_error)?),
             "password" => password_val = Some(field.text().await.map_err(multipart_error)?),
+            "one_time" => {
+                let val = field.text().await.map_err(multipart_error)?;
+                one_time = matches!(val.trim(), "true" | "1" | "on");
+            }
             "expires_at" => expires_val = Some(field.text().await.map_err(multipart_error)?),
             "file" => {
                 // Only keep the last part, the client controls this name
@@ -411,6 +419,7 @@ async fn store_upload(
                 &target,
                 password_hash.as_deref(),
                 expires_at,
+                one_time,
             )
             .await
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
@@ -427,6 +436,7 @@ async fn store_upload(
                 "id": slug,
                 "url": format!("{}/s/{}", state.config.base_url, slug),
                 "expires_at": expires_at,
+                "one_time": one_time,
             })),
         )
             .into_response());
@@ -447,6 +457,7 @@ async fn store_upload(
             syntax: Some(syntax_val.clone().unwrap_or_default()),
             password_hash: password_hash.clone(),
             delete_at: expires_at,
+            one_time,
             created_at: Utc::now(),
         })
     } else if let Some(content) = content_val {
@@ -468,6 +479,7 @@ async fn store_upload(
             syntax: Some(syntax_val.clone().unwrap_or_default()),
             password_hash: password_hash.clone(),
             delete_at: expires_at,
+            one_time,
             created_at: Utc::now(),
         })
     } else {
@@ -492,6 +504,7 @@ async fn store_upload(
                 raw_url: format!("{}/i/raw/{}", state.config.base_url, slug),
                 bin_url: format!("{}/i/bin/{}", state.config.base_url, slug),
                 expires_at,
+                one_time,
             }),
         )
             .into_response());
@@ -548,6 +561,24 @@ fn gone_page() -> Response {
     (StatusCode::NOT_FOUND, page).into_response()
 }
 
+// One-time links are only used up by the POST from this page. Chat apps that
+// fetch links to preview them send a GET, so they can't use one up
+fn one_time_page(ask_password: bool, wrong_password: bool) -> Response {
+    let page = GateTemplate {
+        heading: "This link works once",
+        text: "Opening it uses it up. Nobody can open it again after that, including you.",
+        button: Some("Open it"),
+        ask_password,
+        wrong_password,
+    };
+    let status = if ask_password {
+        StatusCode::UNAUTHORIZED
+    } else {
+        StatusCode::OK
+    };
+    (status, page).into_response()
+}
+
 fn password_page(wrong_password: bool) -> Response {
     let page = GateTemplate {
         heading: "This link needs a password",
@@ -584,6 +615,9 @@ async fn resolve_url(
         return Ok(gone_page());
     };
 
+    if rec.one_time {
+        return Ok(one_time_page(rec.password_hash.is_some(), false));
+    }
     if access_verify(rec.password_hash.as_deref(), q.password.as_deref()).is_err() {
         return Ok(password_page(q.password.is_some()));
     }
@@ -607,7 +641,23 @@ async fn open_url(
 
     let password = form_password(form);
     if access_verify(rec.password_hash.as_deref(), password.as_deref()).is_err() {
-        return Ok(password_page(password.is_some()));
+        return Ok(if rec.one_time {
+            one_time_page(true, password.is_some())
+        } else {
+            password_page(password.is_some())
+        });
+    }
+
+    if rec.one_time {
+        // Whoever deletes the row gets to use the link
+        let taken = state
+            .db
+            .delete_url_by_slug(&slug)
+            .await
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
+        if taken.is_none() {
+            return Ok(gone_page());
+        }
     }
 
     // Must be 303, a 307 would send the password on to the target
@@ -651,6 +701,7 @@ struct ViewTemplate {
     preview: &'static str,
     content: String,
     slug: String,
+    one_time: bool,
 }
 
 async fn view_handler(
@@ -668,6 +719,9 @@ async fn view_handler(
         return Ok(gone_page());
     };
 
+    if rec.one_time {
+        return Ok(one_time_page(rec.password_hash.is_some(), false));
+    }
     if rec.password_hash.is_some() && !is_unlocked(&jar, &slug, &state.config.session_secret) {
         return unlock(&state, &rec, jar, q.password.as_deref());
     }
@@ -691,7 +745,45 @@ async fn open_file(
         return Ok(gone_page());
     };
 
-    unlock(&state, &rec, jar, form_password(form).as_deref())
+    let password = form_password(form);
+    if !rec.one_time {
+        return unlock(&state, &rec, jar, password.as_deref());
+    }
+    if access_verify(rec.password_hash.as_deref(), password.as_deref()).is_err() {
+        return Ok(one_time_page(true, password.is_some()));
+    }
+
+    // The raw file is gone once this is sent, so text goes into the page and
+    // anything else is sent as the file itself
+    let (preview, content) = read_preview(&rec).await;
+    let res = if preview == "text" {
+        render_view(rec.clone(), preview, content).into_response()
+    } else {
+        serve_file(&rec.path, &rec.mime_type, preview != "image").await?
+    };
+    take_file(&state, &rec, res).await
+}
+
+// Sends `res` if this request is the one that gets to delete the file.
+// `res` has to be made first, an open file can still be read after deleting it
+async fn take_file(
+    state: &AppState,
+    rec: &FileRecord,
+    mut res: Response,
+) -> Result<Response, (StatusCode, &'static str)> {
+    let taken = state
+        .db
+        .delete_file_by_slug(&rec.slug)
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
+    if taken.is_none() {
+        return Ok(gone_page());
+    }
+    expiry::remove_stored(&rec.path).await;
+
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(res)
 }
 
 // Remember the password in a cookie, as the viewer also has to load the raw file
@@ -755,6 +847,7 @@ fn render_view(rec: FileRecord, preview: &'static str, content: String) -> ViewT
             .delete_at
             .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
         slug: rec.slug,
+        one_time: rec.one_time,
         title,
         syntax,
         preview,
@@ -780,6 +873,7 @@ struct UploadResponse {
     raw_url: String,
     bin_url: String,
     expires_at: Option<NaiveDateTime>,
+    one_time: bool,
 }
 
 async fn serve_file_handler(
@@ -795,12 +889,38 @@ async fn serve_file_handler(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?
         .ok_or((StatusCode::NOT_FOUND, "not found"))?;
 
+    if rec.one_time {
+        return Ok(Redirect::to(&format!("/i/{}", slug)).into_response());
+    }
     if !is_unlocked(&jar, &slug, &state.config.session_secret) {
         access_verify(rec.password_hash.as_deref(), q.password.as_deref())?;
     }
 
     let as_attachment = mode == "bin";
     serve_file(&rec.path, &rec.mime_type, as_attachment).await
+}
+
+// Lets scripts open one-time files, as a GET never uses them up
+async fn take_file_handler(
+    State(state): State<Arc<AppState>>,
+    Path((mode, slug)): Path<(String, String)>,
+    form: Option<Form<Password>>,
+) -> Result<Response, (StatusCode, &'static str)> {
+    let rec = state
+        .db
+        .get_file_by_slug(&slug)
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?
+        .ok_or((StatusCode::NOT_FOUND, "not found"))?;
+
+    access_verify(rec.password_hash.as_deref(), form_password(form).as_deref())?;
+
+    let res = serve_file(&rec.path, &rec.mime_type, mode == "bin").await?;
+    if rec.one_time {
+        take_file(&state, &rec, res).await
+    } else {
+        Ok(res)
+    }
 }
 
 async fn serve_file(
